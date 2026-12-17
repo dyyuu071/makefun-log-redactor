@@ -21,9 +21,12 @@ replacing, in this exact order and byte-for-byte otherwise:
   over the domain). Jumping natively to the next `k_` / `@` and scanning
   only the candidate reproduces the regexes' leftmost-greedy semantics:
   maximal local-part run before `@`, rightmost domain dot with ≥2 letters
-  after it, maximal key-char run after the prefix.
-- **Cards by regex**; the engine's `\b\d` prefilter beats a
-  hand-written digit-run loop.
+  after it, maximal key-char run after the prefix. Key and email
+  replacements are emitted in a single build over the gaps between key
+  matches, which is exactly the text the email pass would see after key
+  replacement (a `[KEY]` token can be part of no email).
+- **Cards by regex** on the joined text; the engine's `\b\d`
+  prefilter beats a hand-written digit-run loop.
 
 Verified byte-for-byte against all public examples (including the
 1.8 MB practice log) and against the three-`replace` reference on

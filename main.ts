@@ -24,13 +24,20 @@
 //     s/p/mf before it and >= 12 key chars after it is the leftmost match,
 //     and the key chars are taken maximally (greedy {12,}).
 //   - Email: a match's '@' is in the text; the local part is the maximal
-//     run of local chars ending at that '@' (clamped to the end of the
-//     previous match, where the regex search resumes), and the domain
-//     part is fixed by the rightmost dot that has >= 2 letters after it
-//     (the greedy domain class giving back characters), extending through
-//     the maximal letter run after that dot.
-// The card pattern is left to the regex engine, whose \b\d prefilter
-// scans faster than a hand-written digit-run loop in JS.
+//     run of local chars ending at that '@' (clamped to where the regex
+//     search resumes), and the domain part is fixed by the rightmost dot
+//     that has >= 2 letters after it (the greedy domain class giving back
+//     characters), extending through the maximal letter run after it.
+//
+// Keys and emails are emitted in one build: after key replacement the
+// text is original gaps separated by [KEY] tokens, and no email can
+// include a token ('[' and ']' are in neither email class), so emails
+// are searched within each gap, bounded by the next key match. That is
+// exactly the second pass's input, without materialising it. The card
+// pattern is then left to the regex engine on the joined text, whose
+// \b\d prefilter scans faster than a hand-written digit-run loop in JS.
+
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 
 // Character-class flags for byte values 0-255.
 const T = new Uint8Array(256);
@@ -46,64 +53,65 @@ for (let c = 0; c < 256; c++) {
 }
 const LOCAL = 1, DOMAIN = 2, LETTER = 4, KEYCH = 8;
 
-function redactKeys(s) {
+function redactKeysAndEmails(s) {
   const n = s.length;
-  let parts = null, last = 0, pos = 0;
+  let parts = null; // output pieces, created at the first replacement
+  let last = 0; // start of the not-yet-emitted original text
+  let segStart = 0; // start of the current gap (end of previous key)
+  let pos = 0; // key search position
   for (;;) {
-    const i = s.indexOf('k_', pos);
-    if (i < 0) break;
-    let st = -1;
-    const p = i > 0 ? s.charCodeAt(i - 1) : 0;
-    if (p === 115 || p === 112) st = i - 1; // sk_ / pk_
-    else if (p === 102 && i > 1 && s.charCodeAt(i - 2) === 109) st = i - 2; // mfk_
-    if (st < last) { pos = i + 2; continue; }
-    let e = i + 2;
-    while (e < n && (T[s.charCodeAt(e)] & KEYCH)) e++;
-    if (e - i - 2 < 12) { pos = i + 2; continue; }
-    if (!parts) parts = [];
-    parts.push(s.slice(last, st), '[KEY]');
-    last = e; pos = e;
-  }
-  if (!parts) return s;
-  parts.push(s.slice(last));
-  return parts.join('');
-}
-
-function redactEmails(s) {
-  const n = s.length;
-  let parts = null, last = 0, pos = 0;
-  for (;;) {
-    const at = s.indexOf('@', pos);
-    if (at < 0) break;
-    let st = at;
-    while (st > last && (T[s.charCodeAt(st - 1)] & LOCAL)) st--;
-    if (st === at) { pos = at + 1; continue; }
-    let de = at + 1;
-    while (de < n && (T[s.charCodeAt(de)] & DOMAIN)) de++;
-    // Rightmost dot (with at least one domain char before it) that is
-    // followed by at least two letters; match ends after those letters.
-    let end = -1;
-    for (let d = de - 1; d >= at + 2; d--) {
-      if (s.charCodeAt(d) === 46) {
-        let le = d + 1;
-        while (le < n && (T[s.charCodeAt(le)] & LETTER)) le++;
-        if (le - d - 1 >= 2) { end = le; break; }
-      }
+    // Find the next key match [ks, ke), or ks = -1 if there is none.
+    let ks = -1, ke = -1;
+    for (;;) {
+      const i = s.indexOf('k_', pos);
+      if (i < 0) break;
+      let st = -1;
+      const p = i > 0 ? s.charCodeAt(i - 1) : 0;
+      if (p === 115 || p === 112) st = i - 1; // sk_ / pk_
+      else if (p === 102 && i > 1 && s.charCodeAt(i - 2) === 109) st = i - 2; // mfk_
+      if (st < segStart) { pos = i + 2; continue; }
+      let e = i + 2;
+      while (e < n && (T[s.charCodeAt(e)] & KEYCH)) e++;
+      if (e - i - 2 < 12) { pos = i + 2; continue; }
+      ks = st; ke = e;
+      break;
     }
-    if (end < 0) { pos = at + 1; continue; }
+    // Emails in the gap [segStart, segEnd) before that key (or the end).
+    const segEnd = ks < 0 ? n : ks;
+    let ep = segStart;
+    for (;;) {
+      const at = s.indexOf('@', ep);
+      if (at < 0 || at >= segEnd) break;
+      let st = at;
+      while (st > last && (T[s.charCodeAt(st - 1)] & LOCAL)) st--;
+      if (st === at) { ep = at + 1; continue; }
+      let de = at + 1;
+      while (de < segEnd && (T[s.charCodeAt(de)] & DOMAIN)) de++;
+      let end = -1;
+      for (let d = de - 1; d >= at + 2; d--) {
+        if (s.charCodeAt(d) === 46) {
+          let le = d + 1;
+          while (le < segEnd && (T[s.charCodeAt(le)] & LETTER)) le++;
+          if (le - d - 1 >= 2) { end = le; break; }
+        }
+      }
+      if (end < 0) { ep = at + 1; continue; }
+      if (!parts) parts = [];
+      parts.push(s.slice(last, st), '[EMAIL]');
+      last = end; ep = end;
+    }
+    if (ks < 0) break;
     if (!parts) parts = [];
-    parts.push(s.slice(last, st), '[EMAIL]');
-    last = end; pos = end;
+    parts.push(s.slice(last, ks), '[KEY]');
+    last = ke; segStart = ke; pos = ke;
   }
   if (!parts) return s;
   parts.push(s.slice(last));
   return parts.join('');
 }
-
-import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 
 const name = readdirSync('/input')[0];
 const text = readFileSync('/input/' + name, 'latin1');
-const out = redactEmails(redactKeys(text))
+const out = redactKeysAndEmails(text)
   .replace(/\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b/g, '[CARD]');
 writeFileSync('/output/' + name.slice(0, -3) + '.out', out, 'latin1');
